@@ -6,19 +6,27 @@ from graph_algorithms.cli.petri_cover import format_omegas, format_tree, main
 from graph_algorithms.petri import PetriNet
 from graph_algorithms.petri_cover import (
     OMEGA,
+    CoverabilityGraph,
     TreeBuilder,
     TreeNode,
     accelerate,
     build_coverability_graph,
     build_coverability_tree,
     coverability_components,
+    covers,
     dead_markings,
+    dead_transitions,
+    exceeds_growing_token_sum,
     format_marking,
     is_bounded,
     is_cyclic_component,
-    is_safe,
+    is_live,
+    is_reversible,
+    net_bound,
+    non_live_transitions,
     place_bounds,
     terminal_components,
+    vertices_not_returning,
 )
 from graph_algorithms.render import render_petri_net
 from graph_algorithms.render_cover import render_coverability_graph, render_coverability_tree
@@ -69,6 +77,54 @@ q     1 0 0
 marking
 1 0
 """
+
+# The two-slot buffer plus `jam`, which needs three free slots and so never fires.
+JAMMED = """
+pre
+        put get jam
+free     1   0   3
+full     0   1   0
+post
+        put get jam
+free     0   1   3
+full     1   0   0
+marking
+2 0
+"""
+
+# `produce` adds a token out of nothing and `consume` removes one: unbounded, yet live and
+# reversible, and the coverability graph finds no counterexample to either.
+SOURCE_SINK = """
+pre
+        produce consume
+items      0       1
+post
+        produce consume
+items      1       0
+marking
+0
+"""
+
+# Tokens cycle a -> b -> a, and `split` turns one token of b into two of a. No place on its own
+# never decreases, but the total never does and `split` raises it: the net is not reversible.
+GROWING_TOTAL = """
+pre
+        go back split
+a        1   0    0
+b        0   1    1
+post
+        go back split
+a        0   1    2
+b        1   0    0
+marking
+1 0
+"""
+
+
+def analyse(text: str) -> tuple[PetriNet, CoverabilityGraph, list[list[int]]]:
+    net = PetriNet.from_text(text)
+    graph = build_coverability_graph(build_coverability_tree(net))
+    return net, graph, coverability_components(graph)
 
 
 def test_tree_of_a_bounded_net_has_no_omega_and_marks_duplicates():
@@ -223,7 +279,7 @@ def test_bounds_of_a_bounded_net():
 
     assert bounds == {"free": 2, "full": 2}
     assert is_bounded(bounds)
-    assert not is_safe(bounds)
+    assert net_bound(bounds) == 2
 
 
 def test_bounds_of_an_unbounded_net():
@@ -233,13 +289,86 @@ def test_bounds_of_an_unbounded_net():
 
     assert bounds == {"idle": 1, "queue": None, "done": None}
     assert not is_bounded(bounds)
-    assert not is_safe(bounds)
+    assert net_bound(bounds) is None
 
 
-def test_safe_net():
+def test_bound_of_a_net_with_one_token_per_place():
     graph = build_coverability_graph(build_coverability_tree(PetriNet.from_text(DEADLOCK)))
 
-    assert is_safe(place_bounds(graph))
+    assert net_bound(place_bounds(graph)) == 1
+
+
+def test_covers_compares_every_place_and_omega_covers_any_count():
+    assert covers((1, 2), (1, 1))
+    assert covers((OMEGA, 0), (5, 0))
+    assert not covers((1, OMEGA), (2, 0))
+
+
+def test_bounded_net_with_a_single_cycle_is_live_and_reversible():
+    net, graph, components = analyse(BUFFER)
+
+    assert non_live_transitions(graph, components) == {}
+    assert is_live(graph, components)
+    assert vertices_not_returning(graph, net) == []
+    assert is_reversible(graph, net)
+
+
+def test_deadlock_makes_every_transition_not_live_and_the_net_not_reversible():
+    net, graph, components = analyse(DEADLOCK)
+
+    # The dead marking M3 is the terminal component, SCC 3.
+    assert non_live_transitions(graph, components) == {"a": [2], "b": [2], "c": [2]}
+    assert not is_live(graph, components)
+    assert vertices_not_returning(graph, net) == [1, 3]
+    assert not is_reversible(graph, net)
+
+
+def test_a_transition_that_never_fires_is_dead():
+    net, graph, components = analyse(JAMMED)
+
+    assert dead_transitions(graph) == ["jam"]
+    assert non_live_transitions(graph, components) == {"jam": [0]}
+    assert not is_live(graph, components)
+    assert is_reversible(graph, net)
+
+
+def test_unbounded_net_without_a_counterexample_is_live_and_reversible_by_its_graph():
+    net, graph, components = analyse(SOURCE_SINK)
+
+    assert not graph.is_bounded
+    assert not exceeds_growing_token_sum(net, (OMEGA,), (0,))
+    assert is_live(graph, components)
+    assert is_reversible(graph, net)
+
+
+def test_a_sum_that_never_decreases_rules_out_reversibility_with_omegas():
+    net, graph, components = analyse(UNBOUNDED)
+
+    # M1 (1, ω, 0) and M3 (1, ω, ω) cover the initial marking, but queue + done never decreases
+    # (`arrive` raises it, `serve` keeps it) and an omega makes it as large as needed.
+    assert exceeds_growing_token_sum(net, (1, OMEGA, 0), (1, 0, 0))
+    assert not exceeds_growing_token_sum(net, (1, 0, 0), (1, 0, 0))
+    assert vertices_not_returning(graph, net) == [1, 3]
+    assert not is_reversible(graph, net)
+    assert is_live(graph, components)
+
+
+def test_a_total_that_never_decreases_rules_out_reversibility():
+    net, graph, _ = analyse(GROWING_TOTAL)
+
+    assert not graph.is_bounded
+    assert exceeds_growing_token_sum(net, (2, 0), (1, 0))
+    assert not exceeds_growing_token_sum(net, (0, 1), (1, 0))
+    assert vertices_not_returning(graph, net) != []
+    assert not is_reversible(graph, net)
+
+
+def test_finite_places_can_outweigh_a_drop_elsewhere():
+    net = PetriNet.from_text(GROWING_TOTAL)
+
+    # a + b never decreases: (3, 0) has a larger total than (0, 2) despite fewer tokens in b.
+    assert exceeds_growing_token_sum(net, (3, 0), (0, 2))
+    assert not exceeds_growing_token_sum(net, (1, 0), (0, 1))
 
 
 def test_format_marking_writes_omega():
@@ -335,6 +464,8 @@ def test_cli_prints_the_analysis_and_writes_the_net_the_tree_and_the_graph(tmp_p
     assert "queue: unbounded (ω)" in out
     assert "Net is bounded: no" in out
     assert "Unbounded places: queue, done" in out
+    assert "Net is live: yes\n" in out
+    assert "Net is reversible: no\n  Cannot return to the initial marking from: M1, M3\n" in out
     assert f"Petri net written to {tmp_path / 'out_net.svg'}" in out
     assert (tmp_path / "out_net.svg").read_text().startswith("<?xml")
     assert (tmp_path / "out_tree.svg").read_text().startswith("<?xml")
@@ -350,9 +481,10 @@ def test_cli_reports_a_bounded_net(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "Omegas: none" in out
     assert "free: 2-bounded" in out
-    assert "Net is bounded: yes" in out
-    assert "Net is safe (1-bounded): no" in out
+    assert "Net is bounded: yes (2-bounded)\n" in out
     assert "Dead markings: none" in out
+    assert "Net is live: yes\n" in out
+    assert "Net is reversible: yes\n" in out
 
 
 def test_cli_numbers_the_components_from_the_initial_marking(tmp_path, capsys):
@@ -366,6 +498,19 @@ def test_cli_numbers_the_components_from_the_initial_marking(tmp_path, capsys):
     assert "SCC 2: M1 (0, 1)\n" in out
     assert "SCC 3: M3 (0, 0)  [terminal]" in out
     assert "Dead markings: M3" in out
+    assert "Net is live: no\n  a: not live (never fires in terminal SCC 3)\n" in out
+    assert "Cannot return to the initial marking from: M1, M3" in out
+
+
+def test_cli_reports_dead_transitions(tmp_path, capsys):
+    input_file = tmp_path / "net.txt"
+    input_file.write_text(JAMMED)
+
+    main([str(input_file), "-o", str(tmp_path / "out")])
+
+    out = capsys.readouterr().out
+    assert "Net is live: no\n  jam: dead (never fires)\n" in out
+    assert "Net is reversible: yes\n" in out
 
 
 @pytest.mark.parametrize("example", sorted(EXAMPLES.glob("petri*.txt")), ids=lambda path: path.name)

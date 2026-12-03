@@ -1,0 +1,21 @@
+# Tokens cycle p1 -> p2 -> p3 -> p1 (t1, t2, t3), and t4 turns one token of p2 and one of p3
+# into three tokens of p1: every firing of t4 adds a token, so every place is unbounded. The
+# total number of tokens never decreases, so after t4 the net is not reversible.
+pre
+    t1 t2 t3 t4 t5
+p1  1  1  0  0  0
+p2  0  0  0  1  0
+p3  0  0  1  0  0
+p4  0  0  0  0  1
+p5  0  0  0  0  1
+
+post
+    t1 t2 t3 t4 t5
+p1  0   0   0   0   1
+p2  1   0   0   0   0
+p3  0   1   0   0   0
+p4  1   0   1   0   0  
+p5  0   1   0   1   0
+
+marking
+0 1 2 0 0
