@@ -14,13 +14,18 @@ from graph_algorithms.petri_cover import (
     build_coverability_tree,
     coverability_components,
     dead_markings,
+    dead_transitions,
     format_marking,
     is_bounded,
     is_cyclic_component,
-    is_safe,
+    is_live,
+    is_reversible,
+    net_bound,
+    non_live_transitions,
     place_bounds,
     terminal_components,
     vertex_name,
+    vertices_not_returning,
 )
 from graph_algorithms.render import render_petri_net
 from graph_algorithms.render_cover import render_coverability_graph, render_coverability_tree
@@ -64,6 +69,36 @@ def format_bounds(places: tuple[str, ...], bounds: dict[str, int | None]) -> lis
         f"{place}: " + ("unbounded (ω)" if bounds[place] is None else f"{bounds[place]}-bounded")
         for place in places
     ]
+
+
+def format_verdict(holds: bool) -> str:
+    return "yes" if holds else "no"
+
+
+def format_liveness(graph: CoverabilityGraph, components: list[list[int]]) -> list[str]:
+    """Whether the net is live, then one line per transition that is not live."""
+    dead = set(dead_transitions(graph))
+    lines = [f"Net is live: {format_verdict(is_live(graph, components))}"]
+    for transition, missing in non_live_transitions(graph, components).items():
+        if transition in dead:
+            lines.append(f"{transition}: dead (never fires)")
+        else:
+            noun = "SCC" if len(missing) == 1 else "SCCs"
+            numbers = ", ".join(str(i + 1) for i in missing)
+            lines.append(f"{transition}: not live (never fires in terminal {noun} {numbers})")
+    return lines
+
+
+def format_reversibility(graph: CoverabilityGraph, net: PetriNet) -> list[str]:
+    """Whether the net is reversible, then the markings that cannot return to the initial one."""
+    lines = [f"Net is reversible: {format_verdict(is_reversible(graph, net))}"]
+    stuck = vertices_not_returning(graph, net)
+    if stuck:
+        lines.append(
+            "Cannot return to the initial marking from: "
+            + ", ".join(vertex_name(vertex) for vertex in stuck)
+        )
+    return lines
 
 
 def format_components(graph: CoverabilityGraph, components: list[list[int]]) -> list[str]:
@@ -207,7 +242,8 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Analyse a Petri net with its Karp-Miller coverability tree: build the tree "
         "and the coverability graph, find the omegas, the strongly connected components and "
-        "the boundedness of every place, and render the tree and the graph with Graphviz."
+        "the boundedness of every place, decide whether the net is live and reversible, and "
+        "render the tree and the graph with Graphviz."
     )
     parser.add_argument("input", type=Path, help="file with pre, post and marking sections")
     parser.add_argument(
@@ -270,11 +306,19 @@ def main(argv: list[str] | None = None) -> None:
     print("\nBoundedness")
     for line in format_bounds(net.places, bounds):
         print(f"  {line}")
-    print(f"  Net is bounded: {'yes' if is_bounded(bounds) else 'no'}")
-    print(f"  Net is safe (1-bounded): {'yes' if is_safe(bounds) else 'no'}")
+    bound = net_bound(bounds)
+    print(f"  Net is bounded: {'no' if bound is None else f'yes ({bound}-bounded)'}")
     if not is_bounded(bounds):
         unbounded = ", ".join(p for p, bound in bounds.items() if bound is None)
         print(f"  Unbounded places: {unbounded}")
+
+    print("\nLiveness")
+    for line in format_liveness(graph, components):
+        print(f"  {line}")
+
+    print("\nReversibility")
+    for line in format_reversibility(graph, net):
+        print(f"  {line}")
 
     tree_path = output.with_name(f"{output.name}_tree")
     graph_path = output.with_name(f"{output.name}_graph")

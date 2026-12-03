@@ -3,16 +3,18 @@
 The coverability tree is a finite abstraction of the (possibly infinite) reachability set of a
 Petri net. Places that can grow without bound are marked with omega (`OMEGA`), which stands for
 "arbitrarily many tokens". From the tree we derive the coverability graph, its strongly
-connected components and the boundedness of every place.
+connected components, the boundedness of every place, and whether the net is live and reversible.
 """
 
 import math
 from collections import deque
 from dataclasses import dataclass
+from fractions import Fraction
 from functools import cached_property
 
 from graph_algorithms.graph import DirectedGraph
 from graph_algorithms.petri import PetriNet
+from graph_algorithms.simplex import maximize
 from graph_algorithms.tarjan import strongly_connected_components
 
 # Omega behaves like an infinite number of tokens: omega >= n, omega - n = omega, omega + n = omega.
@@ -28,6 +30,11 @@ def format_tokens(tokens: Tokens) -> str:
 
 def format_marking(marking: OmegaMarking) -> str:
     return "(" + ", ".join(map(format_tokens, marking)) + ")"
+
+
+def covers(marking: OmegaMarking, other: OmegaMarking) -> bool:
+    """`marking` covers `other`: at least as many tokens in every place (ω covers any count)."""
+    return all(tokens >= others for tokens, others in zip(marking, other, strict=True))
 
 
 @dataclass(frozen=True)
@@ -109,9 +116,7 @@ def accelerate(
         changed = False
         for ancestor in reversed(ancestors):
             old = ancestor.marking
-            if marking == old or not all(
-                new >= before for new, before in zip(marking, old, strict=True)
-            ):
+            if marking == old or not covers(marking, old):
                 continue
             pumped = tuple(
                 p
@@ -213,6 +218,7 @@ class CoverabilityGraph:
     """
 
     places: tuple[str, ...]
+    transitions: tuple[str, ...]
     markings: dict[int, OmegaMarking]
     edges: tuple[tuple[int, str, int], ...]
     initial: int = 0
@@ -225,6 +231,18 @@ class CoverabilityGraph:
         return index
 
     @cached_property
+    def _predecessors_by_vertex(self) -> dict[int, list[int]]:
+        index: dict[int, list[int]] = {vertex: [] for vertex in self.markings}
+        for source, _, target in self.edges:
+            index[target].append(source)
+        return index
+
+    @cached_property
+    def is_bounded(self) -> bool:
+        """Bounded when no marking has an omega; the graph is then the reachability graph."""
+        return all(OMEGA not in marking for marking in self.markings.values())
+
+    @cached_property
     def self_loops(self) -> frozenset[int]:
         """Vertices with an arc to themselves."""
         return frozenset(source for source, _, target in self.edges if source == target)
@@ -232,6 +250,10 @@ class CoverabilityGraph:
     def successors(self, vertex: int) -> list[int]:
         """Targets of the arcs leaving `vertex` (the index is built once per graph)."""
         return list(self._successors_by_vertex[vertex])
+
+    def predecessors(self, vertex: int) -> list[int]:
+        """Sources of the arcs entering `vertex` (the index is built once per graph)."""
+        return list(self._predecessors_by_vertex[vertex])
 
     def to_directed_graph(self) -> DirectedGraph:
         graph = DirectedGraph()
@@ -250,7 +272,7 @@ def build_coverability_graph(tree: CoverabilityTree) -> CoverabilityGraph:
         for node in tree.nodes
         if node.parent is not None and node.transition is not None
     )
-    return CoverabilityGraph(tree.places, markings, edges)
+    return CoverabilityGraph(tree.places, tree.transitions, markings, edges)
 
 
 def coverability_components(graph: CoverabilityGraph) -> list[list[int]]:
@@ -306,6 +328,116 @@ def is_bounded(bounds: dict[str, int | None]) -> bool:
     return all(bound is not None for bound in bounds.values())
 
 
-def is_safe(bounds: dict[str, int | None]) -> bool:
-    """A net is safe (1-bounded) when no place ever holds more than one token."""
-    return all(bound is not None and bound <= 1 for bound in bounds.values())
+def net_bound(bounds: dict[str, int | None]) -> int | None:
+    """Smallest k such that the net is k-bounded (no place ever holds more than k tokens).
+
+    None when the net is unbounded.
+    """
+    if not is_bounded(bounds):
+        return None
+    return max((bound for bound in bounds.values() if bound is not None), default=0)
+
+
+# The analyses below rely on two properties of the coverability graph, valid for every net:
+# every vertex covers some reachable marking, and every firing sequence from a reachable marking
+# is a path from any vertex that covers it, each vertex on the way covering the marking reached.
+# So what cannot happen from a vertex cannot happen from the marking it covers, and a negative
+# answer is always sound. A positive one is exact when the net is bounded, since the graph is
+# then the reachability graph. When it is unbounded the graph over-approximates the reachable
+# markings (an omega never runs out) and a positive answer is the one the graph gives.
+
+
+def dead_transitions(graph: CoverabilityGraph) -> list[str]:
+    """Transitions that label no arc: they are never enabled in any reachable marking."""
+    fired = {transition for _, transition, _ in graph.edges}
+    return [transition for transition in graph.transitions if transition not in fired]
+
+
+def non_live_transitions(
+    graph: CoverabilityGraph, components: list[list[int]]
+) -> dict[str, list[int]]:
+    """Transitions that are not live, each with the indices of the terminal components without it.
+
+    A transition is live when, from every reachable marking, some continuation fires it. The net
+    never leaves a terminal component once it enters it, so a transition that labels no arc
+    inside a terminal component can never fire again after reaching it.
+    """
+    missing: dict[str, list[int]] = {}
+    terminal = {tuple(component) for component in terminal_components(graph, components)}
+    for i, component in enumerate(components):
+        if tuple(component) not in terminal:
+            continue
+        inside = set(component)
+        fired = {
+            transition
+            for source, transition, target in graph.edges
+            if source in inside and target in inside
+        }
+        for transition in graph.transitions:
+            if transition not in fired:
+                missing.setdefault(transition, []).append(i)
+    return {t: missing[t] for t in graph.transitions if t in missing}
+
+
+def is_live(graph: CoverabilityGraph, components: list[list[int]]) -> bool:
+    """The net is live when every transition is live (see `non_live_transitions`).
+
+    Exact for a bounded net; for an unbounded one a positive answer comes from the graph.
+    """
+    return not non_live_transitions(graph, components)
+
+
+def exceeds_growing_token_sum(net: PetriNet, marking: OmegaMarking, initial: OmegaMarking) -> bool:
+    """Whether `marking` is above `initial` in some weighted token sum that never decreases.
+
+    The sum is `y . M` with weights `y >= 0` such that firing any transition `t` never lowers it:
+    `y . (Post[:, t] - Pre[:, t]) >= 0`. Once a reachable marking is above the initial marking in
+    such a sum, the initial marking is never reached again. The weights are searched with linear
+    programming, scaled to at most 1. An omega place holds as many tokens as needed, so a
+    positive weight on it is enough; otherwise the finite places have to make the sum larger.
+    """
+    places = range(len(net.places))
+    rows = [
+        [Fraction(net.pre[p][t] - net.post[p][t]) for p in places]
+        for t in range(len(net.transitions))
+    ]
+    rows += [[Fraction(int(p == q)) for q in places] for p in places]
+    limits = [Fraction(0)] * len(net.transitions) + [Fraction(1)] * len(net.places)
+    omega = [marking[p] == OMEGA for p in places]
+    if any(omega) and maximize([Fraction(int(o)) for o in omega], rows, limits) > 0:
+        return True
+    # No admissible weights touch an omega place here, so those places do not count.
+    growth = [Fraction(0) if o else Fraction(marking[p] - initial[p]) for p, o in enumerate(omega)]
+    return maximize(growth, rows, limits) > 0
+
+
+def vertices_not_returning(graph: CoverabilityGraph, net: PetriNet) -> list[int]:
+    """Vertices that cover reachable markings from which the initial marking is not reachable.
+
+    Two reasons are sound for any net. A vertex from which no path reaches a vertex that covers
+    the initial marking (found by searching backwards from those vertices). Or a vertex above the
+    initial marking in a weighted token sum that never decreases (`exceeds_growing_token_sum`).
+    The second reason matters for unbounded nets, where an omega covers the initial marking.
+    """
+    initial = graph.markings[graph.initial]
+    returning = {vertex for vertex, marking in graph.markings.items() if covers(marking, initial)}
+    queue = deque(returning)
+    while queue:
+        for source in graph.predecessors(queue.popleft()):
+            if source not in returning:
+                returning.add(source)
+                queue.append(source)
+    return [
+        vertex
+        for vertex, marking in graph.markings.items()
+        if vertex not in returning or exceeds_growing_token_sum(net, marking, initial)
+    ]
+
+
+def is_reversible(graph: CoverabilityGraph, net: PetriNet) -> bool:
+    """The net is reversible when the initial marking is reachable from every reachable marking.
+
+    In a bounded net this means that the coverability graph is strongly connected. Exact for a
+    bounded net; for an unbounded one a positive answer comes from the graph.
+    """
+    return not vertices_not_returning(graph, net)

@@ -107,14 +107,15 @@ Examples in `examples/`:
 | `petri.txt` | Producer / consumer with a one-slot buffer, runs forever |
 | `petri2.txt` | Weighted arcs and a conflict between two transitions sharing a place |
 | `petri3.txt` | Two processes taking two resources in opposite order, without names; firing `t1 t4` deadlocks |
-| `petri4.txt` | Unbounded queue: `queue` becomes ω first and `done` one level later |
-| `petri5.txt` | Bounded buffer with two slots: 2-bounded but not safe, a single cycle |
+| `petri4.txt` | Unbounded queue: `queue` becomes ω first and `done` one level later; not reversible |
+| `petri5.txt` | Bounded buffer with two slots: 2-bounded, live and reversible, a single cycle |
+| `petri6.txt` | A cycle plus a transition that adds a token at every firing: unbounded, and not reversible because the total never decreases |
 
 ### Petri net coverability analysis (Karp-Miller)
 
 Non-interactive analysis of a place/transition net (`graph_algorithms.petri_cover`) that uses the
 same input files as the token game. It builds the coverability tree, derives the coverability graph
-and analyses both, prints a report and renders three images: the net itself at its initial
+and analyses both (boundedness, liveness and reversibility), prints a report and renders three images: the net itself at its initial
 marking (`<output>_net.<format>`, drawn like in the token game), the coverability tree
 (`<output>_tree.<format>`) and the coverability graph with its strongly connected components
 (`<output>_graph.<format>`).
@@ -139,8 +140,21 @@ uv run petri_cover examples/petri2.txt -f png -o output/parts
   components are drawn as clusters; the report marks terminal components (no arc leaves them) and
   dead markings (no enabled transition).
 - **Boundedness.** A place is unbounded when ω appears in it; otherwise its bound is the most
-  tokens it holds in any marking. The net is bounded when every place is, and safe when every
-  bound is at most 1.
+  tokens it holds in any marking. The net is bounded when every place is, and then it is
+  k-bounded with k the largest bound of its places.
+- **Liveness.** A transition is live when, from every reachable marking, it can still fire
+  later. The net never leaves a terminal component, so a transition that fires inside no terminal
+  component is not live; one that labels no arc at all is dead (it never fires). The net is live
+  when every transition is.
+- **Reversibility.** The net is reversible when the initial marking can be reached again from
+  every reachable marking. It is not when some marking cannot reach one that covers the initial
+  marking, or when it is above the initial marking in a weighted sum of tokens that no transition
+  decreases (for example the total number of tokens, when every transition produces at least as
+  many as it consumes). The weights are found with an exact simplex (`graph_algorithms.simplex`).
+- **Bounded or not.** When the net is bounded the coverability graph is the reachability graph and
+  liveness and reversibility are decided exactly (reversible means a single strongly connected
+  component). When it is unbounded the graph over-approximates the reachable markings, since an ω
+  never runs out of tokens: a "no" is still certain, while a "yes" is the answer the graph gives.
 
 With `-i` (`--interactive`) the tree is built step by step instead: at each step it shows the
 current node, the path from the root and the enabled transitions, and you type the one to fire.
